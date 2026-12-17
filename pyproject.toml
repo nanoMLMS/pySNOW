@@ -30,6 +30,9 @@ dependencies = [
 tests = [
     "pytest"
 ]
+plot = [
+    "matplotlib"
+]
 
 [tool.setuptools_scm]
 version_scheme = "post-release"
