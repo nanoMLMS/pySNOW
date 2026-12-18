@@ -33,6 +33,11 @@ tests = [
 plot = [
     "matplotlib"
 ]
+gui = [
+    "PySide6",
+    "pyvista",
+    "pyvistaqt"
+]
 
 [tool.setuptools_scm]
 version_scheme = "post-release"

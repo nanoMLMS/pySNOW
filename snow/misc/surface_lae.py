@@ -1,5 +1,6 @@
 import argparse
 import re
+from collections import Counter
 from pathlib import Path
 
 from snow.descriptors.lae import LAE
@@ -79,25 +80,41 @@ def _write_extxyz(
             )
 
 
-def _plot_classification_histogram(classifications, output_path: Path) -> Path:
+def _plot_classification_histogram(
+    classifications, elements, output_path: Path
+) -> Path:
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     class_names = list(_CLASSIFICATION_CODES)
-    class_numbers = [
-        _CLASSIFICATION_CODES[classification]
-        for classification in classifications
-        if classification in _CLASSIFICATION_CODES
-    ]
-    bins = [index - 0.5 for index in range(len(class_names) + 1)]
+    counts_by_species: dict[str, Counter[str]] = {}
+    for element, classification in zip(elements, classifications):
+        if classification in _CLASSIFICATION_CODES:
+            counts_by_species.setdefault(element, Counter())[classification] += 1
 
+    species = sorted(counts_by_species)
     figure, axis = plt.subplots()
-    axis.hist(class_numbers, bins=bins)
+    bottoms = [0] * len(class_names)
+    default_colors = plt.get_cmap("tab10")
+    species_colors = {"Au": "goldenrod", "Pd": "darkslateblue"}
+    for index, element in enumerate(species):
+        counts = counts_by_species[element]
+        values = [counts[classification] for classification in class_names]
+        axis.bar(
+            range(len(class_names)),
+            values,
+            bottom=bottoms,
+            color=species_colors.get(element, default_colors(index % 10)),
+            label=element,
+        )
+        bottoms = [bottom + value for bottom, value in zip(bottoms, values)]
     axis.set_xticks(range(len(class_names)), class_names)
     axis.set_xlabel("LAE classification")
     axis.set_ylabel("Surface atom count")
+    if species:
+        axis.legend(title="Species")
     figure.tight_layout()
 
     plot_path = output_path.with_name(
@@ -170,7 +187,7 @@ def main(argv=None) -> Path:
         source_comment,
     )
     if args.plot:
-        _plot_classification_histogram(classifications, output_path)
+        _plot_classification_histogram(classifications, elements, output_path)
     return output_path
 
 

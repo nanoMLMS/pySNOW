@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from snow.descriptors.surface_lae import surface_lae
+from snow.misc.surface_lae import _plot_classification_histogram
 
 
 def test_surface_lae_classifies_each_homo_surface_atom_as_shell():
@@ -69,3 +70,32 @@ def test_surface_lae_classifies_atoms_from_their_own_bond_counts():
 def test_surface_lae_rejects_mismatched_elements_and_coordinates():
     with pytest.raises(ValueError, match="same number of atoms"):
         surface_lae(["Au"], np.empty((0, 3)), cut_off=1.1, surface_cn_cutoff=2)
+
+
+def test_classification_histogram_stacks_counts_by_species(monkeypatch, tmp_path):
+    import matplotlib.pyplot as plt
+
+    calls = []
+    original_bar = plt.bar
+
+    def recording_bar(x, height, **kwargs):
+        calls.append(
+            (list(x), list(height), list(kwargs.get("bottom", [0] * len(height))))
+        )
+        return original_bar(x, height, **kwargs)
+
+    monkeypatch.setattr(plt, "bar", recording_bar)
+    output_path = tmp_path / "surface.extxyz"
+
+    plot_path = _plot_classification_histogram(
+        ["shell", "shell", "mixed", "shell"],
+        ["Au", "Pd", "Pd", "Au"],
+        output_path,
+    )
+
+    assert plot_path == tmp_path / "surface_classification.png"
+    assert plot_path.is_file()
+    assert calls == [
+        ([0, 1, 2, 3], [2, 0, 0, 0], [0, 0, 0, 0]),
+        ([0, 1, 2, 3], [1, 0, 0, 1], [2, 0, 0, 0]),
+    ]

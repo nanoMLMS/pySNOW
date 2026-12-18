@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass
+from multiprocessing import Pool
 from pathlib import Path
+from typing import TextIO
 
 import numpy as np
 
 from snow.descriptors.lae import LAE
 from snow.descriptors.surface_lae import surface_lae
-from snow.io import read_xyz
+from snow.io import read_xyz_movie
 from snow.misc.sagcn import (
     bridge_gcn,
     four_hollow_gcn,
@@ -41,6 +44,9 @@ class AdsorptionSite:
     position: np.ndarray
     atom_indices: list[int]
     sgcn: float
+    chemical_ordering: str
+    histogram_category: str
+    frame_index: int
 
 
 def _parse_bulk_distances(value: str) -> dict[str, float]:
@@ -82,32 +88,114 @@ def _histogram_category(elements: list[str], atom_indices: list[int]) -> str:
     return next(iter(site_species)) if len(site_species) == 1 else "Mixed"
 
 
-def _default_output_path(input_path: Path) -> Path:
-    return input_path.with_name(f"{input_path.stem}_sagcn.extxyz")
+def _default_output_path(input_path: Path, output_dir: Path | None = None) -> Path:
+    directory = output_dir or input_path.parent
+    return directory / f"{input_path.stem}_sagcn.extxyz"
+
+
+def _configuration_tick_positions(
+    frame_count: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    major_interval = max(1, frame_count // 10)
+    return (
+        np.arange(0, frame_count, major_interval),
+        np.arange(frame_count),
+    )
+
+
+def _available_cpu_count() -> int:
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if process_cpu_count is not None:
+        return process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def _read_frame_comments(input_path: Path) -> list[str]:
+    comments = []
+    with input_path.open(encoding="utf-8") as input_file:
+        while True:
+            atom_count_line = input_file.readline()
+            if not atom_count_line:
+                break
+            atom_count = int(atom_count_line.strip())
+            comment = input_file.readline()
+            if not comment:
+                raise ValueError("XYZ configuration is missing its comment line")
+            comments.append(comment.strip())
+            for _ in range(atom_count):
+                if not input_file.readline():
+                    raise ValueError("XYZ configuration is missing atom records")
+    return comments
+
+
+def _site_records(
+    type_name: str,
+    positions: np.ndarray,
+    ensembles: list[list[int]],
+    gcns: list[float],
+    elements: list[str],
+    frame_index: int,
+) -> list[AdsorptionSite]:
+    records = []
+    for position, atom_indices, sgcn in zip(positions, ensembles, gcns):
+        atom_indices = list(atom_indices)
+        records.append(
+            AdsorptionSite(
+                type_name,
+                position,
+                atom_indices,
+                float(sgcn),
+                _chemical_ordering(elements, atom_indices),
+                _histogram_category(elements, atom_indices),
+                frame_index,
+            )
+        )
+    return records
 
 
 def _plot_lae_histogram(
-    classifications: list[str], output_path: Path
+    classifications_by_species: dict[str, list[tuple[str, int]]],
+    output_path: Path,
 ) -> Path:
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    counts = Counter(
-        classification
-        for classification in classifications
-        if classification in _LAE_CLASSIFICATIONS
-    )
+    species = sorted(classifications_by_species)
+    counts_by_species = {
+        element: Counter(
+            classification
+            for classification, _ in records
+            if classification in _LAE_CLASSIFICATIONS
+        )
+        for element, records in classifications_by_species.items()
+    }
     figure, axis = plt.subplots()
-    axis.bar(
-        _LAE_CLASSIFICATIONS,
-        [counts[classification] for classification in _LAE_CLASSIFICATIONS],
-    )
+    bottoms = [0] * len(_LAE_CLASSIFICATIONS)
+    default_colors = plt.get_cmap("tab10")
+    species_colors = {"Au": "goldenrod", "Pd": "darkslateblue"}
+    for index, element in enumerate(species):
+        counts = counts_by_species[element]
+        values = [
+            counts[classification] for classification in _LAE_CLASSIFICATIONS
+        ]
+        axis.bar(
+            _LAE_CLASSIFICATIONS,
+            values,
+            bottom=bottoms,
+            color=species_colors.get(element, default_colors(index % 10)),
+            label=element,
+        )
+        bottoms = [bottom + value for bottom, value in zip(bottoms, values)]
     axis.set_xlabel("Surface LAE classification")
     axis.set_ylabel("Surface atom count")
+    if species:
+        axis.legend(title="Species")
     figure.tight_layout()
-    plot_path = output_path.with_name(f"{output_path.stem}_surface_lae.png")
+    plot_path = output_path.with_name(f"{output_path.stem}_surface_lae.pdf")
     figure.savefig(plot_path)
     plt.close(figure)
     return plot_path
@@ -115,7 +203,7 @@ def _plot_lae_histogram(
 
 def _plot_site_histogram(
     sites: list[AdsorptionSite],
-    elements: list[str],
+    species: list[str],
     type_name: str,
     output_path: Path,
     bins: int,
@@ -125,12 +213,10 @@ def _plot_site_histogram(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    species = sorted(set(elements))
     categories = species + ["Mixed"]
     values_by_category = {category: [] for category in categories}
     for site in sites:
-        category = _histogram_category(elements, site.atom_indices)
-        values_by_category[category].append(site.sgcn)
+        values_by_category[site.histogram_category].append(site.sgcn)
 
     figure, axis = plt.subplots()
     colors = [
@@ -146,18 +232,146 @@ def _plot_site_histogram(
     )
     axis.set_xlabel("Strained generalized coordination number (SGCN)")
     axis.set_ylabel("Site count")
-    axis.set_title(f"{type_name.replace('_', ' ').title()} adsorption sites")
     if sites:
         axis.legend(title="Site composition")
     figure.tight_layout()
-    plot_path = output_path.with_name(f"{output_path.stem}_{type_name}_sgcn.png")
+    plot_path = output_path.with_name(f"{output_path.stem}_{type_name}_sgcn.pdf")
     figure.savefig(plot_path)
     plt.close(figure)
     return plot_path
 
 
-def _write_extxyz(
+def _plot_trajectory_histograms(
+    sites: list[AdsorptionSite],
     output_path: Path,
+    bins: int,
+    frame_count: int,
+) -> list[Path]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    sites_by_type_and_ordering: dict[tuple[str, str], list[AdsorptionSite]] = {}
+    for site in sites:
+        key = (site.type_name, site.chemical_ordering)
+        sites_by_type_and_ordering.setdefault(key, []).append(site)
+
+    plot_paths = []
+    frame_edges = np.arange(frame_count + 1) - 0.5
+    major_ticks, minor_ticks = _configuration_tick_positions(frame_count)
+    for (type_name, ordering), grouped_sites in sorted(
+        sites_by_type_and_ordering.items()
+    ):
+        figure, axis = plt.subplots()
+        histogram = axis.hist2d(
+            [site.sgcn for site in grouped_sites],
+            [site.frame_index for site in grouped_sites],
+            bins=[bins, frame_edges],
+            cmap="viridis",
+        )
+        figure.colorbar(histogram[3], ax=axis, label="Site count")
+        axis.set_xlabel("Strained generalized coordination number (SGCN)")
+        axis.set_ylabel("Configuration index")
+        axis.set_yticks(major_ticks)
+        axis.set_yticks(minor_ticks, minor=True)
+        axis.set_ylim(-0.5, frame_count - 0.5)
+        figure.tight_layout()
+        plot_path = output_path.with_name(
+            f"{output_path.stem}_{type_name}_{ordering}_sgcn_by_configuration.pdf"
+        )
+        figure.savefig(plot_path)
+        plt.close(figure)
+        plot_paths.append(plot_path)
+    return plot_paths
+
+
+def _plot_lae_trajectory_histograms(
+    lae_by_species: dict[str, list[tuple[str, int]]],
+    output_path: Path,
+    frame_count: int,
+) -> list[Path]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    classification_indices = {
+        classification: index
+        for index, classification in enumerate(_LAE_CLASSIFICATIONS)
+    }
+    classification_edges = np.arange(len(_LAE_CLASSIFICATIONS) + 1) - 0.5
+    frame_edges = np.arange(frame_count + 1) - 0.5
+    major_ticks, minor_ticks = _configuration_tick_positions(frame_count)
+    plot_paths = []
+    for species, records in sorted(lae_by_species.items()):
+        figure, axis = plt.subplots()
+        histogram = axis.hist2d(
+            [classification_indices[classification] for classification, _ in records],
+            [frame_index for _, frame_index in records],
+            bins=[classification_edges, frame_edges],
+            cmap="viridis",
+        )
+        figure.colorbar(histogram[3], ax=axis, label="Surface atom count")
+        axis.set_xlabel("Surface LAE classification")
+        axis.set_ylabel("Configuration index")
+        axis.set_xticks(range(len(_LAE_CLASSIFICATIONS)), _LAE_CLASSIFICATIONS)
+        axis.set_yticks(major_ticks)
+        axis.set_yticks(minor_ticks, minor=True)
+        axis.set_ylim(-0.5, frame_count - 0.5)
+        figure.tight_layout()
+        plot_path = output_path.with_name(
+            f"{output_path.stem}_lae_{species}_by_configuration.pdf"
+        )
+        figure.savefig(plot_path)
+        plt.close(figure)
+        plot_paths.append(plot_path)
+    return plot_paths
+
+
+def _plot_lae_bond_histograms(
+    bond_counts_by_species: dict[str, list[tuple[int, int]]],
+    output_path: Path,
+) -> list[Path]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    all_bond_counts = [
+        counts
+        for species_counts in bond_counts_by_species.values()
+        for counts in species_counts
+    ]
+    if not all_bond_counts:
+        return []
+    homo_edges = np.arange(max(counts[0] for counts in all_bond_counts) + 2) - 0.5
+    hetero_edges = np.arange(max(counts[1] for counts in all_bond_counts) + 2) - 0.5
+
+    plot_paths = []
+    for species, bond_counts in sorted(bond_counts_by_species.items()):
+        figure, axis = plt.subplots()
+        histogram = axis.hist2d(
+            [counts[0] for counts in bond_counts],
+            [counts[1] for counts in bond_counts],
+            bins=[homo_edges, hetero_edges],
+            cmap="viridis",
+        )
+        figure.colorbar(histogram[3], ax=axis, label="Atom count")
+        axis.set_xlabel("Homo-bonds per atom")
+        axis.set_ylabel("Hetero-bonds per atom")
+        figure.tight_layout()
+        plot_path = output_path.with_name(
+            f"{output_path.stem}_lae_2d_{species}_counts.pdf"
+        )
+        figure.savefig(plot_path)
+        plt.close(figure)
+        plot_paths.append(plot_path)
+    return plot_paths
+
+
+def _write_extxyz(
+    output_file: TextIO,
     elements: list[str],
     coords: np.ndarray,
     coordination: np.ndarray,
@@ -185,39 +399,37 @@ def _write_extxyz(
         classification: index
         for index, classification in enumerate(_LAE_CLASSIFICATIONS)
     }
-    with output_path.open("w", encoding="utf-8") as output_file:
-        output_file.write(f"{len(elements) + len(sites)}\n")
-        output_file.write(" ".join(comment_parts) + "\n")
-        for index, (element, position) in enumerate(zip(elements, coords)):
-            x, y, z = position
-            classification = classifications[index]
-            output_file.write(
-                f"{element} {x:.10g} {y:.10g} {z:.10g} "
-                f"{int(coordination[index])} {int(homo_bonds[index])} "
-                f"{int(hetero_bonds[index])} {int(surface_mask[index])} "
-                f"{classification} "
-                f"{classification_codes.get(classification, -1)} -1 nan NA\n"
-            )
+    output_file.write(f"{len(elements) + len(sites)}\n")
+    output_file.write(" ".join(comment_parts) + "\n")
+    for index, (element, position) in enumerate(zip(elements, coords)):
+        x, y, z = position
+        classification = classifications[index]
+        output_file.write(
+            f"{element} {x:.10g} {y:.10g} {z:.10g} "
+            f"{int(coordination[index])} {int(homo_bonds[index])} "
+            f"{int(hetero_bonds[index])} {int(surface_mask[index])} "
+            f"{classification} "
+            f"{classification_codes.get(classification, -1)} -1 nan NA\n"
+        )
 
-        for site in sites:
-            x, y, z = site.position
-            ordering = _chemical_ordering(elements, site.atom_indices)
-            output_file.write(
-                f"X {x:.10g} {y:.10g} {z:.10g} 0 0 0 0 NA -1 "
-                f"{_SITE_TYPES[site.type_name]} {site.sgcn:.10g} {ordering}\n"
-            )
+    for site in sites:
+        x, y, z = site.position
+        output_file.write(
+            f"X {x:.10g} {y:.10g} {z:.10g} 0 0 0 0 NA -1 "
+            f"{_SITE_TYPES[site.type_name]} {site.sgcn:.10g} "
+            f"{site.chemical_ordering}\n"
+        )
 
 
-def analyze(
-    input_path: Path,
-    output_path: Path,
+def _analyze_configuration(
+    elements: list[str],
+    coords: np.ndarray,
     cutoff: float,
     surface_cn_cutoff: float,
     site_cn_cutoff: int,
     dbulk: dict[str, float],
-    bins: int = 30,
-) -> Path:
-    elements, coords = read_xyz(input_path)
+    frame_index: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str], list[AdsorptionSite]]:
     coordination, homo_bonds, hetero_bonds = LAE(elements, coords, cutoff)
     surface_mask = coordination < surface_cn_cutoff
     lae_analysis = surface_lae(elements, coords, cutoff, surface_cn_cutoff)
@@ -231,17 +443,27 @@ def analyze(
     )
     atop_indices = np.flatnonzero(coordination < site_cn_cutoff)
     sites.extend(
-        AdsorptionSite("atop", position, [int(index)], float(sgcn))
-        for index, position, sgcn in zip(atop_indices, atop_positions, atop_gcns)
+        _site_records(
+            "atop",
+            atop_positions,
+            [[int(index)] for index in atop_indices],
+            atop_gcns,
+            elements,
+            frame_index,
+        )
     )
 
     bridge_positions, bridge_pairs, bridge_gcns = bridge_gcn(
         elements, coords, cutoff, site_cn_cutoff, dbulk
     )
     sites.extend(
-        AdsorptionSite("bridge", position, list(pair), float(sgcn))
-        for position, pair, sgcn in zip(
-            bridge_positions, bridge_pairs, bridge_gcns
+        _site_records(
+            "bridge",
+            bridge_positions,
+            bridge_pairs,
+            bridge_gcns,
+            elements,
+            frame_index,
         )
     )
 
@@ -249,9 +471,13 @@ def analyze(
         elements, coords, cutoff, site_cn_cutoff, dbulk
     )
     sites.extend(
-        AdsorptionSite("three_hollow", position, list(triplet), float(sgcn))
-        for position, triplet, sgcn in zip(
-            three_positions, triplets, three_gcns
+        _site_records(
+            "three_hollow",
+            three_positions,
+            triplets,
+            three_gcns,
+            elements,
+            frame_index,
         )
     )
 
@@ -259,37 +485,125 @@ def analyze(
         elements, coords, cutoff, site_cn_cutoff, dbulk
     )
     sites.extend(
-        AdsorptionSite("four_hollow", position, list(fourplet), float(sgcn))
-        for position, fourplet, sgcn in zip(
-            four_positions, fourplets, four_gcns
+        _site_records(
+            "four_hollow",
+            four_positions,
+            fourplets,
+            four_gcns,
+            elements,
+            frame_index,
         )
     )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with input_path.open(encoding="utf-8") as input_file:
-        next(input_file)
-        source_comment = input_file.readline().strip()
-    _write_extxyz(
-        output_path,
-        elements,
-        coords,
+    return (
         coordination,
         homo_bonds,
         hetero_bonds,
         surface_mask,
         classifications,
         sites,
-        source_comment,
     )
 
-    _plot_lae_histogram(classifications, output_path)
+
+def analyze(
+    input_path: Path,
+    output_path: Path,
+    cutoff: float,
+    surface_cn_cutoff: float,
+    site_cn_cutoff: int,
+    dbulk: dict[str, float],
+    bins: int = 30,
+) -> Path:
+    elements_by_frame, coords_by_frame = read_xyz_movie(str(input_path))
+    comments = _read_frame_comments(input_path)
+    if not elements_by_frame:
+        raise ValueError("Input XYZ file contains no configurations")
+    if len(elements_by_frame) != len(comments):
+        raise ValueError("Could not match XYZ comments to all configurations")
+
+    tasks = [
+        (
+            elements,
+            coords,
+            cutoff,
+            surface_cn_cutoff,
+            site_cn_cutoff,
+            dbulk,
+            frame_index,
+        )
+        for frame_index, (elements, coords) in enumerate(
+            zip(elements_by_frame, coords_by_frame)
+        )
+    ]
+    if len(tasks) == 1:
+        frame_results = [_analyze_configuration(*tasks[0])]
+    else:
+        worker_count = min(_available_cpu_count(), len(tasks))
+        with Pool(processes=worker_count) as pool:
+            frame_results = pool.starmap(_analyze_configuration, tasks)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    all_sites = []
+    all_species = set()
+    lae_by_species: dict[str, list[tuple[str, int]]] = {}
+    lae_bond_counts_by_species: dict[str, list[tuple[int, int]]] = {}
+    with output_path.open("w", encoding="utf-8") as output_file:
+        for frame_index, (elements, coords, source_comment, result) in enumerate(
+            zip(elements_by_frame, coords_by_frame, comments, frame_results)
+        ):
+            (
+                coordination,
+                homo_bonds,
+                hetero_bonds,
+                surface_mask,
+                classifications,
+                sites,
+            ) = result
+            _write_extxyz(
+                output_file,
+                elements,
+                coords,
+                coordination,
+                homo_bonds,
+                hetero_bonds,
+                surface_mask,
+                classifications,
+                sites,
+                source_comment,
+            )
+            all_sites.extend(sites)
+            all_species.update(elements)
+            for element, classification in zip(elements, classifications):
+                if classification in _LAE_CLASSIFICATIONS:
+                    lae_by_species.setdefault(element, []).append(
+                        (classification, frame_index)
+                    )
+            for element, homo_count, hetero_count in zip(
+                elements, homo_bonds, hetero_bonds
+            ):
+                lae_bond_counts_by_species.setdefault(element, []).append(
+                    (int(homo_count), int(hetero_count))
+                )
+
+    _plot_lae_histogram(lae_by_species, output_path)
+    species = sorted(all_species)
     for type_name in _SITE_TYPES:
         _plot_site_histogram(
-            [site for site in sites if site.type_name == type_name],
-            elements,
+            [site for site in all_sites if site.type_name == type_name],
+            species,
             type_name,
             output_path,
             bins,
+        )
+    _plot_lae_bond_histograms(lae_bond_counts_by_species, output_path)
+    if len(elements_by_frame) > 1:
+        _plot_trajectory_histograms(
+            all_sites, output_path, bins, len(elements_by_frame)
+        )
+        _plot_lae_trajectory_histograms(
+            {element: lae_by_species.get(element, []) for element in species},
+            output_path,
+            len(elements_by_frame),
         )
     return output_path
 
@@ -298,7 +612,7 @@ def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(
         description=(
             "Calculate surface LAE and atop, bridge, three-hollow, and "
-            "four-hollow SGCN analyses for one XYZ/extxyz configuration."
+            "four-hollow SGCN analyses for every XYZ/extxyz configuration."
         )
     )
     parser.add_argument("input_configuration", type=Path)
@@ -339,10 +653,30 @@ def main(argv: list[str] | None = None) -> Path:
         type=Path,
         help="Output extxyz path (default: <input stem>_sagcn.extxyz)",
     )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="Directory for the extxyz and all PDF plots (default: input directory)",
+    )
     args = parser.parse_args(argv)
     if args.bins < 1:
         parser.error("--bins must be a positive integer")
-    output_path = args.output or _default_output_path(args.input_configuration)
+    if args.output_dir is None:
+        output_path = args.output or _default_output_path(args.input_configuration)
+    else:
+        output_dir = args.output_dir
+        if args.output is None:
+            output_path = _default_output_path(
+                args.input_configuration, output_dir
+            )
+        else:
+            output_path = (
+                args.output
+                if args.output.is_absolute()
+                else output_dir / args.output
+            )
+            if not output_path.resolve().is_relative_to(output_dir.resolve()):
+                parser.error("--output must be inside --output-dir")
     return analyze(
         args.input_configuration,
         output_path,
