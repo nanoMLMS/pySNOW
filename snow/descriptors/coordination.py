@@ -19,7 +19,7 @@ def coordination_number(coords, cut_off, neigh_list=False, pbc=False, box=None):
     pbc : bool, default False
         Whether to apply periodic boundary conditions.
     box : np.ndarray, optional
-        Simulation box size (either [Lx, Ly, Lz] or [[xmin, xmax], [ymin, ymax], [zmin, zmax]] or 3 cell vectors (shape (3,3) - slower)).
+        Simulation box size (either [Lx, Ly, Lz] or [[xmin, xmax], [ymin, ymax], [zmin, zmax]] or 3 cell vectors (shape (3,3) - slower if not orthorombic)).
 
     Returns
     -------
@@ -171,9 +171,11 @@ def bridge_gcn(coords: np.ndarray,
     #b_gcn = np.zeros(len(pairs))
     b_gcn=[]
     sites=[]
+    pairs_return = []
     for i, p in enumerate(pairs):
         if not (coord_numb[p[0]] < thr_cn and coord_numb[p[1]] < thr_cn):
             continue
+        pairs_return.append(p) #if not skipped in the line above
         neigh_1 = neigh_list[p[0]]
         neigh_2 = neigh_list[p[1]]
         neigh_unique_12 = np.unique(np.concatenate((neigh_1, neigh_2)))
@@ -203,10 +205,11 @@ def bridge_gcn(coords: np.ndarray,
             pos_2 = coords[p[1]]
             sites.append((pos_1 + pos_2) / 2)
     if phantom:
-        return np.asarray(sites), pairs, b_gcn
+        return np.asarray(sites), pairs_return, b_gcn
     else:
-        return pairs, b_gcn
+        return pairs_return, b_gcn
 
+#TODO: separate find_triplets and find_fourplets, check return types to uniform to multidimensional np.arrays also for triplets and fourplets + check collinearity
 def three_hollow_gcn(coords: np.ndarray, 
                      cut_off: float, 
                      thr_cn: int, 
@@ -313,6 +316,7 @@ def three_hollow_gcn(coords: np.ndarray,
 def four_hollow_gcn(coords: np.ndarray, 
                     cut_off: float, 
                     thr_cn: int, 
+                    extended_cutoff: float = None,
                     phantom: bool=True,
                     dbulk: float = None,
                     cn_max: float = 26.0, 
@@ -331,6 +335,8 @@ def four_hollow_gcn(coords: np.ndarray,
     thr_cn : int
         a threshold coordination number value. Only atoms with coordination < thr_cn are considered for the GCN calculation
         (e.g. only surface atoms are considered)
+    extended_cutoff: float, default 1.3*cutoff (if None)
+        cutoff to find second neighbours. Default to 1.3*cutoff, which is ok for FCC materials
     phantom : bool, default True
         If True, also returns the coordinates of the midpoints between fourplets ('phantom' atoms indicating the 4-hollow sites)
     dbulk: float, optional
@@ -369,7 +375,9 @@ def four_hollow_gcn(coords: np.ndarray,
     # neighbor list and coordination number not compatible!
     neigh_list, coord_numb = coordination_number(coords=coords, cut_off=cut_off, 
                                                  neigh_list=True, pbc=pbc, box=box)
-    snb, _ = coordination_number(coords=coords, cut_off=cut_off * 1.3, neigh_list=True, pbc=pbc, box=box)
+    if extended_cutoff is None:
+        extended_cutoff = 1.3*cut_off #ok for fcc systems
+    snb = nearest_neighbours(coords=coords, cut_off=extended_cutoff, pbc=pbc, box=box)
     current = 0
     for j in range(len(pairs)):
         for k in range(j):
@@ -386,7 +394,7 @@ def four_hollow_gcn(coords: np.ndarray,
             check = len(set(indices))
             if check != 4:
                 continue  # got a shared atom
-            # check if pairs are common atmostsecond neighbors
+            # check if pairs are common atmost second neighbors
             common_nb_j = np.intersect1d(snb[indices[0]], snb[indices[1]], assume_unique=True)
             if (indices[2] in common_nb_j) and (indices[3] in common_nb_j):
                 new_fours = sorted(indices)
@@ -428,3 +436,69 @@ def four_hollow_gcn(coords: np.ndarray,
         return np.asarray(sites), fours, fh_gcn
     else:
         return fours, fh_gcn
+
+
+def get_surface_atoms(el, coords, cutoff, style, threshold=None, return_ids=False, **kwargs):
+    """
+    Get the atoms on the surface in the system.
+    
+    This selection can be done according to different metrics. Currently implemented:
+    are styles that check if the coordination number or generalized coordination number
+    are below a given threshold (style=='cn' and style=='agcn', respectively).
+    
+    Parameters
+    ----------
+    el: list
+        a list of chemical symbols of the atoms in the system
+    coords: ndarray
+        xyz cooridnates of the atoms in the system
+    cutoff: float
+        cutoff distance to define adjacent atoms in the system
+    style: str
+        choose the method to define surface atom. Currently implemented are 'cn' (coordination number)
+        and 'agcn' (atop generalized coordination number). In both cases, the coordination value is 
+        compared with a threshold (see the `threshold` argument), and if it is lower than the threshold
+        value, the atom is considered as a surface atom.
+    threshold: float, optional
+        a threshold to compare coordination numbers of the atoms and distinguish surface vs bulk ones. 
+        Atoms are considered to be in the surface is the coordination/agcn is < threshold.
+        Defaults are 10 for `style==cn` and 8.5 for `style==agcn`.
+    **kwargs:
+        other arguments you might want to pass to the coordination number/agcn function
+
+    Returns
+    -------
+    el_surf: list
+        chemical symbols of selected surface atoms
+    coords_surf: ndarray
+        coordinates of selected surface atoms
+    ids_surf: ndarray
+        ids of the surface atoms. Only returned if `return_ids==True`.
+    """
+
+    implemented_styles = ("cn", "agcn")
+    default_thresholds = {'cn': 10, 'agcn': 8.6}
+
+    if style == "cn":
+        threshold = threshold if threshold is not None else default_thresholds["cn"]
+        descs = coordination_number(coords, cutoff, **kwargs)
+    elif style == "agcn":
+        threshold = threshold if threshold is not None else default_thresholds["agcn"]
+        if "thr_cn" in kwargs:
+            raise ValueError(
+                "style='agcn' does not accept the 'thr_cn' argument here: "
+                "the surface selection is governed by the `threshold` argument."
+            )
+        _, descs = agcn_calculator(coords, cutoff, **kwargs)
+    else:
+        raise ValueError(f"style {style} not implemented: only possible styles are {implemented_styles}")
+
+    surf_idxs = np.where(descs<threshold)[0]
+
+    el_surf = [e for i, e in enumerate(el) if i in surf_idxs]
+    coords_surf = coords[surf_idxs]
+
+    if return_ids:
+        return el_surf, coords_surf, surf_idxs
+    else:
+        return el_surf, coords_surf

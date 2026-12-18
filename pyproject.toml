@@ -23,12 +23,20 @@ requires-python = ">=3.9"
 
 dependencies = [
     "numpy",
-    "scipy"
+    "scipy>=1.15"
 ]
 
 [project.optional-dependencies]
 tests = [
     "pytest"
+]
+plot = [
+    "matplotlib"
+]
+gui = [
+    "PySide6",
+    "pyvista",
+    "pyvistaqt"
 ]
 
 [tool.setuptools_scm]
